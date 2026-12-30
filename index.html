@@ -503,9 +503,12 @@ body[data-view="rec"] #topbar{display:none}
 
     <div class="set-group">
       <p class="set-title">Rédaction IA du résumé</p>
-      <p class="set-intro" style="margin-top:8px">La rédaction utilise <strong>GPT-OSS 120B</strong> via Groq — la même clé que la transcription, aucun réglage supplémentaire. Le modèle peut être changé ci-dessous.</p>
+      <p class="set-intro" style="margin-top:8px">Avec une clé Gemini, la rédaction utilise Gemini ; sinon <strong>GPT-OSS 120B</strong> via Groq — la même clé que la transcription, aucun réglage supplémentaire. Le modèle peut être changé ci-dessous.</p>
       <div style="margin-top:16px">
-        <span class="field-label">Modèle (modifiable)</span>
+        <span class="field-label">Clé Gemini gratuite — recommandée pour les cours</span>
+        <input id="gemini-key" class="model-input" type="password" autocomplete="off" placeholder="Collez la clé de aistudio.google.com" onchange="localStorage.setItem('echo_gemini_key',this.value.trim())">
+        <p class="model-hint">Créez-la sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. Le cours entier est alors rédigé en une seule passe ; Groq sert de secours. Le modèle ci-dessous ne concerne que Groq.</p>
+        <span class="field-label">Modèle Groq (secours)</span>
         <input id="ai-model-input" class="model-input" type="text" spellcheck="false" autocomplete="off" placeholder="nom exact du modèle">
       </div>
       <div class="model-tools">
@@ -869,12 +872,58 @@ const GROQ_URL='https://api.groq.com/openai/v1/audio/transcriptions';
 const GROQ_CHAT='https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODELS='https://api.groq.com/openai/v1/models';
 const AI_DEFAULT_MODEL='openai/gpt-oss-120b';
-const AI_PREF=['openai/gpt-oss-120b','openai/gpt-oss-20b','moonshotai/kimi-k2-instruct','qwen/qwen3-32b'];
+const AI_PREF=['openai/gpt-oss-120b','qwen/qwen3.8-27b','openai/gpt-oss-20b'];
+const GEM={get key(){return localStorage.getItem('echo_gemini_key')||''}};
+const GEM_MODELS=['gemini-helium','gemini-4-hydrogen','gemini-3.8-flash','gemini-3.5-flash-lite'];
+async function geminiJSON(system,user,signal,onTry){
+  let last='';
+  for(const m of GEM_MODELS){
+    onTry(m);
+    for(let a=0;a<2;a++){
+      const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+m+':generateContent',{method:'POST',signal,
+        headers:{'Content-Type':'application/json','x-goog-api-key':GEM.key},
+        body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents:[{role:'user',parts:[{text:user}]}],
+          generationConfig:{responseMimeType:'application/json',maxOutputTokens:60000}})});
+      const j=await r.json().catch(()=>({}));
+      if(r.ok){
+        const t=((j.candidates?.[0]?.content?.parts)||[]).filter(p=>!p.thought).map(p=>p.text||'').join('');
+        if(t.trim())return {data:extractJSON(t),model:m};
+        last='réponse vide';break;
+      }
+      last=j.error?.message||('erreur '+r.status);
+      if(a===0&&(r.status===500||r.status===503)){await wait(5000);continue}
+      break;
+    }
+  }
+  throw new Error(last);
+}
+/* Secours Groq pour les cours : chaque passage est rédigé en détail puis assemblé,
+   au lieu d'être compressé en notes (ce qui perdait des informations). */
+async function groqCours(sess,sys,signal,phase,prog){
+  const S=sess.segments,secs=[],pv=[],notions=new Map();let i=0;
+  while(i<S.length){
+    const a=i;let w=0;
+    while(i<S.length&&(i===a||w+wordCount(S[i].text)<=1100)){w+=wordCount(S[i].text);i++}
+    prog(.85*a/S.length);
+    await waitForTokens(7000,ms=>phase('Régulation du quota','Reprise dans '+Math.round(ms/1000)+' s'),signal);
+    phase('Rédaction détaillée',Math.round(100*a/S.length)+' % du cours');
+    const r=extractJSON(await aiChat([{role:'system',content:sys},{role:'user',content:`Extrait d'un cours universitaire (« ${sess.title} »), transcription horodatée :\n---\n${transcriptForAI(S.slice(a,i))}\n---\nRédige des notes de cours complètes de CET extrait, sans perdre aucune définition, étape de raisonnement, exemple, chiffre, auteur ou date. Ignore le hors-sujet. Corrige les erreurs évidentes de transcription d'après le contexte ; signale les doutes. N'invente rien. JSON : {"sections":[{"titre":"","depuis":"mm:ss","contenu":"","points_importants":[],"exemples_et_applications":[],"chiffres_formules_donnees":[]}],"notions":[{"terme":"","definition":"","depuis":"mm:ss"}],"passages_a_verifier":[{"depuis":"mm:ss","probleme":""}]}`}],
+      {maxTokens:4000,signal,onWait:ms=>phase('Pause quota Groq','Reprise dans '+Math.round(ms/1000)+' s')}));
+    secs.push(...(r.sections||[]));pv.push(...(r.passages_a_verifier||[]));
+    for(const n of r.notions||[]){const k=String(n.terme||'').toLowerCase();if(k&&!notions.has(k))notions.set(k,n)}
+  }
+  secs.forEach((x,k)=>x.numero=k+1);
+  const plan=secs.map(x=>x.titre+' : '+(x.points_importants||[]).join(' ; ')).join('\n').slice(0,9000);
+  await waitForTokens(6500,ms=>phase('Régulation du quota','Reprise dans '+Math.round(ms/1000)+' s'),signal);
+  phase('Synthèse finale','Vue d’ensemble, objectifs et révisions');
+  const f=extractJSON(await aiChat([{role:'system',content:sys},{role:'user',content:`Plan détaillé d'un cours :\n${plan}\nSans rien inventer, réponds en JSON : {"metadonnees":{"titre":"","discipline":""},"vue_densemble":"","objectifs_pedagogiques":[],"points_cles":[],"questions_revision":[{"question":"","reponse":""}]}`}],{maxTokens:3000,signal}));
+  return {...f,sections:secs,notions:[...notions.values()],passages_a_verifier:pv};
+}
 const AI={
   get model(){return localStorage.getItem('echo_ai_model')||AI_DEFAULT_MODEL},
   set model(v){if(v&&v!==AI_DEFAULT_MODEL)localStorage.setItem('echo_ai_model',v);else localStorage.removeItem('echo_ai_model')},
   get key(){return CFG.key},
-  get ready(){return !!CFG.key}
+  get ready(){return !!(CFG.key||GEM.key)}
 };
 const isChatModel=id=>!/whisper|tts|guard|embed|rerank|moderation|distil-whisper/i.test(id);
 async function fetchChatModels(force){
@@ -1171,9 +1220,9 @@ Exigences :
 - "metadonnees" : titre du cours (déduit du contenu ou du contexte), discipline, "duree" (dernier horodatage visible de la source), "qualite_transcription" ("bonne", "moyenne" ou "degradee") et "note_qualite" (1 phrase maximum sur les défauts de la source : passages tronqués, inaudibles, manquants).
 - "vue_densemble" : 4 à 10 phrases résumant le propos d'ensemble, la démarche et les résultats principaux, proportionnées à la durée et à la richesse de l'enregistrement.
 - "objectifs_pedagogiques" : 3 à 6 objectifs formulés en termes de ce que l'étudiant doit savoir ou savoir faire à l'issue du cours.
-- "sections" : 5 à 15 sections couvrant l'intégralité du contenu utile, sans omission d'aucune notion traitée. Chaque section comprend :
+- "sections" : autant de sections que le cours en demande, couvrant l'intégralité du contenu utile, sans omission d'aucune notion traitée. Chaque section comprend :
   - "numero", "titre" (court et informatif), "depuis" (horodatage copié exactement de la source, correspondant au premier passage traité) ;
-  - "contenu" : un développement rédigé de 100 à 300 mots, reformulé dans un style pédagogique fluide, détaillé et autonome ;
+  - "contenu" : un développement rédigé aussi long que la matière l\'exige (souvent 200 à 500 mots, avec chaque étape des raisonnements), reformulé dans un style pédagogique fluide, détaillé et autonome ;
   - "points_importants" : 2 à 6 points synthétiques ;
   - "exemples_et_applications" : exemples, cas concrets, anecdotes pédagogiques mentionnés (tableau vide si aucun) ;
   - "chiffres_formules_donnees" : données chiffrées, formules, dates, seuils, unités et valeurs numériques restitués exactement (tableau vide si aucun).
@@ -1184,7 +1233,7 @@ Exigences :
 
 Règles de fidélité :
 - N'invente rien d'absent de la source : pas d'apport de connaissance externe, pas de chiffres ni dates approximatifs, pas d'interprétation personnelle.
-- Conserve exactement les termes techniques, noms propres, sigles, unités, chiffres et formules ; les définitions explicites de l'enseignant peuvent être reprises quasi mot à mot.
+- Corrige les erreurs évidentes de transcription (homophones, termes techniques, noms propres) d\'après le contexte ; en cas de doute, signale-le dans passages_a_verifier.\n- Conserve exactement les termes techniques, noms propres, sigles, unités, chiffres et formules ; les définitions explicites de l'enseignant peuvent être reprises quasi mot à mot.
 - Les horodatages sont toujours copiés exactement depuis la source, jamais estimés ni recalculés.
 
 Règles de structuration :
@@ -1276,6 +1325,7 @@ async function aiChat(messages,opts={}){
     lastErr=new Error(err);
     if(res.status===401||res.status===403)
       throw new Error('clé refusée ('+res.status+') — vérifiez la clé Groq dans les réglages');
+    if(res.status===413){const e=new Error(err);e.tpmTooLarge=true;throw e}
     if(res.status===429){
       const mLim=/limit\s*[: ]\s*(\d+)/i.exec(err);
       const mReq=/requested\s+(\d+)/i.exec(err);
@@ -1443,6 +1493,18 @@ async function runAIDraft(sess){
   try{
     const words=wordCount(sess.segments.map(x=>x.text).join(' '));
     phase('Préparation',words+' mots · '+AI.model);
+    let D=null,used='';
+    if(GEM.key){
+      try{
+        const g=await geminiJSON(sys,mainPrompt(sess,null),ctl.signal,m=>phase('Rédaction avec Gemini',m+' · transcription entière, quelques minutes'));
+        D=g.data;used=g.model;
+      }catch(e){
+        if(e.name==='AbortError'||!CFG.key)throw e;
+        toast('Gemini indisponible ('+e.message+') — bascule sur Groq.','warn',6000);
+      }
+    }
+    if(!D&&isCours)D=await groqCours(sess,sys,ctl.signal,phase,prog);
+    if(!D){
     let digest=null;
     if(words>1700){
       let chunkWords=1400;
@@ -1497,19 +1559,20 @@ async function runAIDraft(sess){
       }
     }
     prog(0.75);
-    const need=Math.round(wordCount(digest||transcriptForAI(sess.segments))*1.7)+(isCours?12000:6000);
+    const need=Math.round(wordCount(digest||transcriptForAI(sess.segments))*1.7)+3500;
     await waitForTokens(need,ms=>phase('Régulation du quota','Reprise dans '+Math.round(ms/1000)+' s…'),ctl.signal);
     phase('Rédaction du résumé',digest?'Assemblage des lots et rédaction finale…':'Le modèle structure et reformule le document…');
     const out=await aiChat([
       {role:'system',content:sys},
       {role:'user',content:mainPrompt(sess,digest)}
-    ],{maxTokens:isCours?12000:6000,signal:ctl.signal,onWait:ms=>{phase('Pause quota Groq','Reprise dans '+Math.round(ms/1000)+' s…')}});
-    const D=extractJSON(out);
+    ],{maxTokens:3500,signal:ctl.signal,onWait:ms=>{phase('Pause quota Groq','Reprise dans '+Math.round(ms/1000)+' s…')}});
+    D=extractJSON(out);
+    }
     if(!D||(!D.vue_densemble&&!(D.sections||[]).length&&!(D.points_cles||[]).length&&!(D.objectifs_pedagogiques||[]).length))
       throw new Error('réponse du modèle inexploitable');
     prog(1);
     phase('Mise en forme','');
-    sess.aiModel=AI.model;
+    sess.aiModel=used||AI.model;
     sess.docHTML=buildAIDocHTML(D,sess);
     await saveSession(sess);
     clearInterval(tm);
@@ -1792,7 +1855,7 @@ async function groqPostUnit(unit,key,sess,signal,onPhase,model){
     fd.append('response_format','verbose_json');
     if(CFG.lang!=='auto')fd.append('language',CFG.lang);
     fd.append('temperature','0');
-    if(sess&&sess.title)fd.append('prompt',sess.title.slice(0,220));
+    if(sess&&sess.title)fd.append('prompt',(sess.title||'').slice(0,150)+'. '+(sess._tail||'').slice(-400));
     let r;
     try{
       r=await xhrPost(GROQ_URL,fd,{Authorization:'Bearer '+key},{
@@ -1805,7 +1868,7 @@ async function groqPostUnit(unit,key,sess,signal,onPhase,model){
     if(r.ok){
       let data={};
       try{data=JSON.parse(r.body)}catch(e){throw new Error('réponse illisible de Groq')}
-      const segs=(data.segments||[]).map(s=>({
+      const segs=(data.segments||[]).filter(s=>!(s.no_speech_prob>0.6&&s.avg_logprob<-1)&&!(s.compression_ratio>2.4)).map(s=>({
         start:Math.round((s.start||0)*1000),
         end:Math.round((s.end||0)*1000),
         text:String(s.text||'').trim()})).filter(s=>s.text);
@@ -1887,6 +1950,7 @@ async function runApiTranscription(sess){
       const base=units.length>1?('Morceau '+(i+1)+'/'+units.length):'Transcription';
       prog(i/units.length);
       phase(base,'Whisper '+(model.includes('turbo')?'turbo':'large-v3')+' · '+fmtMo(u.blob.size)+(units.length>1?' · départ '+fmtClock(offset):''));
+      sess._tail=segs.slice(-6).map(x=>x.text).join(' ');
       let r;
       try{
         r=await groqPostUnit(u,key,sess,ctl.signal,(a,b)=>phase(a||base,b),model);
@@ -2364,7 +2428,7 @@ async function startSession(){
     toast('Le micro n\u2019est pas accessible depuis ce navigateur.','warn');btn.disabled=false;return;
   }
   let stream;
-  try{stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:type!=='cours',noiseSuppression:type!=='cours',autoGainControl:true}})}
   catch(e){
     try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}
     catch(e2){toast('Accès au micro refusé — autorisez-le dans les réglages du navigateur.','warn');btn.disabled=false;return}
@@ -3607,6 +3671,7 @@ function openSettings(){
   showQuota();
 }
 function refreshAIFields(){
+  const g=$('#gemini-key');if(g)g.value=GEM.key;
   const inp=$('#ai-model-input');
   if(inp)inp.value=AI.model;
 }
